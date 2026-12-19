@@ -1,5 +1,7 @@
 # HQPlayerKit
 
+[![CI](https://github.com/majorgreys/HQPlayerKit/actions/workflows/ci.yml/badge.svg)](https://github.com/majorgreys/HQPlayerKit/actions/workflows/ci.yml)
+
 A Swift client for the [HQPlayer](https://www.signalyst.com) control protocol
 (XML over TCP port 4321): status and info, transport, volume, and the
 filter / shaper / mode / sample-rate settings, plus LAN discovery and saved
@@ -45,6 +47,12 @@ await hqp.disconnect()
 together with `applyProfile(_:)`. For commands without a wrapper, `send(_:)`
 takes a raw `HQPlayerCommand`. Logging goes to `os.Logger` under
 `HQPlayerKitLog.subsystem` (default `"HQPlayerKit"`).
+
+## Used by
+
+- [Centipede](https://github.com/majorgreys/centipede), a macOS menubar
+  controller for Roon. Its `centipede hqplayer` commands and MCP tools are
+  built on HQPlayerKit.
 
 ## Tests
 
