@@ -7,8 +7,8 @@ A Swift client for the [HQPlayer](https://www.signalyst.com) control protocol
 filter / shaper / mode / sample-rate settings, plus saved profiles. Pure Swift
 concurrency, no dependencies.
 
-This is a personal project, written for fun and shared in case the Swift is
-useful to someone else. It is what
+I wrote this for my own use, and I'm sharing it in case the Swift is useful
+to someone else. It is what
 [Centipede](https://github.com/majorgreys/centipede) uses to talk to HQPlayer.
 It is 0.x, so the API can change between minor versions. Issues and pull
 requests are welcome; I work on it in my spare time.
