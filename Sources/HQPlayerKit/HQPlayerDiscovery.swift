@@ -13,15 +13,14 @@ public struct DiscoveredHQPlayer: Sendable, Equatable {
 
 /// UDP discovery for HQPlayer instances on the LAN.
 ///
-/// **Caveat:** the research doc names a `<discover>hqplayer</discover>` probe
-/// on port 4321 but doesn't pin down the multicast group address (or whether
+/// **Caveat:** HQPlayer is reported to answer a `<discover>hqplayer</discover>` probe
+/// on port 4321, but I could not pin down the multicast group address (or whether
 /// HQPlayer answers broadcast). This implementation broadcasts to
 /// `255.255.255.255:4321` — the lowest-friction probe that should work on a
 /// flat home LAN — and parses replies as either a literal hostname/name pair
 /// or as an XML reply containing `name="..."`. If no replies arrive, the
 /// caller gets an empty array; that's the signal to fall back to a configured
-/// host. Tracked as a follow-up (the wire details for HQPlayer's discovery
-/// reply format are not in the research doc).
+/// host. The wire details of HQPlayer's discovery reply are unconfirmed.
 public enum HQPlayerDiscovery {
     public static func discover(timeout: TimeInterval = 2, port: Int = 4321) async -> [DiscoveredHQPlayer] {
         let probe = Data("<discover>hqplayer</discover>".utf8)

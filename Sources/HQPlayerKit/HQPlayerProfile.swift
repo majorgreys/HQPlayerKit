@@ -1,7 +1,7 @@
 import Foundation
 
 /// A named bundle of HQPlayer DSP settings. HQPlayer 5 has no native
-/// profile-switching primitive (see research doc), so a profile is just a
+/// profile-switching command (see "Sources" in the README), so a profile is just a
 /// recipe of `<SetFilter/>`, `<SetShaping/>`, `<SetMode/>`, `<SetRate/>`,
 /// `<Volume/>` mutations replayed in sequence.
 public struct HQPlayerProfile: Codable, Sendable, Equatable {

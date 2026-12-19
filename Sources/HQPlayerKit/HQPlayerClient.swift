@@ -6,8 +6,8 @@ import Network
 /// One actor owns one `NWConnection`. Single in-flight request at a time;
 /// concurrent callers serialize naturally on the actor. On any transport
 /// failure the client transitions to a terminal disconnected state and all
-/// subsequent calls throw — the research doc explicitly scopes reconnect
-/// out, leaving it to the caller.
+/// subsequent calls throw. Reconnecting is left to the caller: call
+/// `connect()` again.
 public actor HQPlayerClient: HQPlayerCommandSink {
     public static let defaultPort: Int = 4321
 
@@ -260,7 +260,7 @@ public actor HQPlayerClient: HQPlayerCommandSink {
 
     /// Format dB without trailing-zero noise. HQPlayer accepts integer or
     /// decimal strings; we emit `-30` for whole numbers and `-30.5` for
-    /// fractional, matching the wire examples in the research doc.
+    /// fractional.
     private func formatVolumeDB(_ db: Double) -> String {
         if db.rounded() == db {
             return String(Int(db))
