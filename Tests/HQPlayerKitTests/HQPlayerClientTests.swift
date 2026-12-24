@@ -58,15 +58,60 @@ final class FakeTransport: HQPlayerTransport, @unchecked Sendable {
         }
     }
 
+    /// When set, the first `receive` parks until `releaseParked()`, then
+    /// throws `connectionClosed`.
+    var parkFirstReceive = false
+    private var parked: CheckedContinuation<Void, Never>?
+    private var parkedWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Returns once a receive is parked.
+    func waitUntilParked() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let now = lock.withLock { () -> Bool in
+                if parked != nil { return true }
+                parkedWaiters.append(c)
+                return false
+            }
+            if now { c.resume() }
+        }
+    }
+
+    func releaseParked() {
+        let c = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            defer { parked = nil }
+            return parked
+        }
+        c?.resume()
+    }
+
     func receive() async throws -> Data {
-        try lock.withLock {
+        let park = lock.withLock { () -> Bool in
+            defer { parkFirstReceive = false }
+            return parkFirstReceive
+        }
+        if park {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    parked = c
+                    defer { parkedWaiters = [] }
+                    return parkedWaiters
+                }
+                for w in waiters { w.resume() }
+            }
+            throw HQPlayerError.connectionClosed
+        }
+        return try lock.withLock {
             _receiveCalls += 1
             guard !_chunks.isEmpty else { throw HQPlayerError.connectionClosed }
             return _chunks.removeFirst()
         }
     }
 
+    var cancelCalls: Int { lock.withLock { _cancelCalls } }
+    private var _cancelCalls = 0
+
     func cancel() {
+        lock.withLock { _cancelCalls += 1 }
         let handler = lock.withLock { onState }
         DispatchQueue.global().async { handler?(.cancelled) }
     }
@@ -256,6 +301,29 @@ final class HQPlayerClientTests: XCTestCase {
         let info = try await c.getInfo()
         XCTAssertEqual(info.engine, "5.36.3")
         XCTAssertEqual(second.sent.count, 1)
+    }
+
+    func test_staleSendFailingAfterReconnectLeavesTheNewConnectionAlone() async throws {
+        let first = FakeTransport(chunks: []) // second read: EOF
+        first.parkFirstReceive = true
+        let second = FakeTransport(chunks: [
+            xmlDecl + "<GetInfo engine=\"5.36.3\"/>",
+            xmlDecl + "<Status state=\"2\"/>",
+        ])
+        let box = TransportQueue([first, second])
+        let c = HQPlayerClient(host: "fake", port: 4321, makeTransport: { _, _ in box.next() })
+        try await c.connect()
+        let stale = Task { try await c.getInfo() } // parks on the old connection
+        await first.waitUntilParked()
+        do { _ = try await c.status(); XCTFail("should throw") } catch {} // EOF on the old one
+        try await withTimeout { try await c.connect() }
+        let info = try await c.getInfo()
+        XCTAssertEqual(info.engine, "5.36.3")
+        first.releaseParked() // the stale send now fails
+        do { _ = try await stale.value; XCTFail("stale send should throw") } catch {}
+        let s = try await c.status()
+        XCTAssertEqual(s.state, 2, "the new connection must still work")
+        XCTAssertEqual(second.cancelCalls, 0, "the stale send must not cancel the new connection")
     }
 
     // MARK: Stray pushes are not replies

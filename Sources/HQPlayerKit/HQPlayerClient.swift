@@ -99,6 +99,7 @@ public actor HQPlayerClient: HQPlayerCommandSink {
     public func send(_ command: HQPlayerCommand) async throws -> HQPlayerResponse {
         if let fatalError { throw fatalError }
         guard let conn = connection else { throw HQPlayerError.notConnected }
+        let gen = generation
         let payload = HQPlayerCodec.encode(command)
         let response: HQPlayerResponse
         do {
@@ -106,11 +107,15 @@ public actor HQPlayerClient: HQPlayerCommandSink {
             response = try await readReply(to: command.name, conn: conn)
         } catch let error as HQPlayerError where error.isTransportFailure {
             // The socket is dead: latch the error and drop the connection so
-            // the next connect() makes a new one.
-            fatalError = error
-            conn.cancel()
-            connection = nil
-            generation &+= 1
+            // the next connect() makes a new one. Only if it is still the
+            // current one: across the awaits above another call may have
+            // reconnected, and a stale failure mustn't touch the new connection.
+            if gen == generation {
+                fatalError = error
+                conn.cancel()
+                connection = nil
+                generation &+= 1
+            }
             throw error
         }
         if let result = response.result, result != "OK" {
