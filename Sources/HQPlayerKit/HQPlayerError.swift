@@ -21,6 +21,16 @@ public enum HQPlayerError: Error, Equatable {
     case noCurrentTrack
 }
 
+extension HQPlayerError {
+    /// The socket itself failed: the connection can't be used again.
+    var isTransportFailure: Bool {
+        switch self {
+        case .connectionClosed, .sendFailed, .receiveFailed, .connectionFailed: return true
+        default: return false
+        }
+    }
+}
+
 extension HQPlayerError: LocalizedError, CustomStringConvertible {
     public var errorDescription: String? {
         switch self {

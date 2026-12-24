@@ -11,6 +11,14 @@ final class FakeTransport: HQPlayerTransport, @unchecked Sendable {
     private var _sent: [Data] = []
     private var _receiveCalls = 0
     private let startStates: [HQPlayerTransportState]
+    private var started = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    /// When set, `send` throws this.
+    var sendError: HQPlayerError? {
+        get { lock.withLock { _sendError } }
+        set { lock.withLock { _sendError = newValue } }
+    }
+    private var _sendError: HQPlayerError?
 
     init(startStates: [HQPlayerTransportState] = [.ready], chunks: [String] = []) {
         self.startStates = startStates
@@ -21,12 +29,33 @@ final class FakeTransport: HQPlayerTransport, @unchecked Sendable {
     var receiveCalls: Int { lock.withLock { _receiveCalls } }
 
     func start(onState: @escaping @Sendable (HQPlayerTransportState) -> Void) {
-        lock.withLock { self.onState = onState }
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            self.onState = onState
+            started = true
+            defer { startWaiters = [] }
+            return startWaiters
+        }
         for s in startStates { onState(s) }
+        for w in waiters { w.resume() }
+    }
+
+    /// Returns once `start` has been called.
+    func waitUntilStarted() async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.withLock { () -> Bool in
+                if started { return true }
+                startWaiters.append(c)
+                return false
+            }
+            if resumeNow { c.resume() }
+        }
     }
 
     func send(_ data: Data) async throws {
-        lock.withLock { _sent.append(data) }
+        try lock.withLock {
+            if let e = _sendError { throw e }
+            _sent.append(data)
+        }
     }
 
     func receive() async throws -> Data {
@@ -129,7 +158,7 @@ final class HQPlayerClientTests: XCTestCase {
         let t = FakeTransport(startStates: [.other]) // never becomes ready
         let c = client(t)
         let pending = Task { try await c.connect() }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await t.waitUntilStarted()
         await c.disconnect()
         do {
             try await withTimeout { try await pending.value }
@@ -160,6 +189,87 @@ final class HQPlayerClientTests: XCTestCase {
             XCTFail("connect should throw")
         } catch {
             XCTAssertEqual(error as? HQPlayerError, .connectionFailed("refused"))
+        }
+    }
+
+    func test_cancellingTheCallerEndsAPendingConnect() async throws {
+        let t = FakeTransport(startStates: [.other]) // never becomes ready
+        let c = client(t)
+        let pending = Task { try await c.connect() }
+        await t.waitUntilStarted()
+        pending.cancel()
+        do {
+            try await withTimeout { try await pending.value }
+            XCTFail("connect should throw")
+        } catch is TimedOut {
+            XCTFail("connect() ignored the caller's cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "got \(error)")
+        }
+        // The cancelled attempt left nothing behind: the client is not connected.
+        do {
+            _ = try await c.getInfo()
+            XCTFail("should not be connected")
+        } catch {}
+    }
+
+    // MARK: I/O errors latch
+
+    func test_sendFailureLatchesTheClient() async throws {
+        let t = FakeTransport(chunks: [xmlDecl + "<GetInfo engine=\"5\"/>"])
+        let c = client(t)
+        try await c.connect()
+        t.sendError = .sendFailed("broken pipe")
+        do { _ = try await c.getInfo(); XCTFail("should throw") } catch {
+            XCTAssertEqual(error as? HQPlayerError, .sendFailed("broken pipe"))
+        }
+        t.sendError = nil
+        do { _ = try await c.getInfo(); XCTFail("latched client should throw") } catch {
+            XCTAssertEqual(error as? HQPlayerError, .sendFailed("broken pipe"))
+        }
+        XCTAssertTrue(t.sent.isEmpty, "a latched client must not touch the socket")
+    }
+
+    func test_receiveFailureLatchesTheClient() async throws {
+        let t = FakeTransport(chunks: []) // EOF on first read
+        let c = client(t)
+        try await c.connect()
+        do { _ = try await c.getInfo(); XCTFail("should throw") } catch {
+            XCTAssertEqual(error as? HQPlayerError, .connectionClosed)
+        }
+        do { _ = try await c.status(); XCTFail("latched client should throw") } catch {
+            XCTAssertEqual(error as? HQPlayerError, .connectionClosed)
+        }
+        XCTAssertEqual(t.sent.count, 1, "the second call must not send")
+    }
+
+    // MARK: Stray pushes are not replies
+
+    func test_bufferedStatusPushIsSkippedForGetInfo() async throws {
+        let t = FakeTransport(chunks: [
+            xmlDecl + "<Status state=\"2\"/>" + xmlDecl + "<GetInfo engine=\"5.36.3\" name=\"chef\"/>",
+        ])
+        let c = client(t)
+        try await c.connect()
+        let info = try await c.getInfo()
+        XCTAssertEqual(info.engine, "5.36.3")
+        XCTAssertEqual(info.name, "chef")
+    }
+
+    func test_tooManyMismatchedRepliesThrow() async throws {
+        let push = xmlDecl + "<Status state=\"2\"/>"
+        let t = FakeTransport(chunks: Array(repeating: push, count: 20))
+        let c = client(t)
+        try await c.connect()
+        do {
+            _ = try await withTimeout { try await c.getInfo() }
+            XCTFail("should throw")
+        } catch is TimedOut {
+            XCTFail("hung")
+        } catch {
+            guard case .parseFailure? = error as? HQPlayerError else {
+                return XCTFail("got \(error)")
+            }
         }
     }
 

@@ -19,6 +19,9 @@ public actor HQPlayerClient: HQPlayerCommandSink {
     /// the connection or any I/O error) every subsequent call throws this
     /// without touching the socket. `connect()` is the only thing that clears it.
     private var fatalError: HQPlayerError?
+    /// Bumped by every connect() and disconnect(). State callbacks carry
+    /// the generation they were made for and are ignored once it moves on.
+    private var generation: UInt64 = 0
     private let makeTransport: @Sendable (String, Int) -> any HQPlayerTransport
 
     public init(host: String, port: Int = HQPlayerClient.defaultPort) {
@@ -34,41 +37,53 @@ public actor HQPlayerClient: HQPlayerCommandSink {
 
     public func connect() async throws {
         if connection != nil { return }
+        try Task.checkCancellation()
         let conn = makeTransport(host, port)
         connection = conn
         receiveBuffer.removeAll(keepingCapacity: true)
         fatalError = nil
+        generation &+= 1
+        let gen = generation
 
-        let id = ObjectIdentifier(conn)
         do {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                // Resumed exactly once, on the first of ready / failed /
-                // cancelled. `.cancelled` matters: a connect that never gets
-                // an answer ends that way when `disconnect()` cancels it, and
-                // without resuming here the caller's task stays suspended forever.
-                let once = ResumeOnce(cont)
-                conn.start { [weak self] state in
-                    switch state {
-                    case .ready:
-                        once.resume()
-                    case .failed(let message):
-                        once.resume(throwing: HQPlayerError.connectionFailed(message))
-                        Task { await self?.handleFailure(.connectionFailed(message), from: id) }
-                    case .cancelled:
-                        once.resume(throwing: HQPlayerError.connectionClosed)
-                        Task { await self?.handleFailure(.connectionClosed, from: id) }
-                    case .other:
-                        break
+            // Cancelling the caller cancels the connection, which reports
+            // `.cancelled` and so resumes the continuation below.
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    // Resumed exactly once, on the first of ready / failed /
+                    // cancelled. `.cancelled` matters: a connect that never gets
+                    // an answer ends that way when `disconnect()` cancels it, and
+                    // without resuming here the caller's task stays suspended forever.
+                    let once = ResumeOnce(cont)
+                    conn.start { [weak self] state in
+                        switch state {
+                        case .ready:
+                            once.resume()
+                        case .failed(let message):
+                            once.resume(throwing: HQPlayerError.connectionFailed(message))
+                            Task { await self?.handleFailure(.connectionFailed(message), generation: gen) }
+                        case .cancelled:
+                            once.resume(throwing: HQPlayerError.connectionClosed)
+                            Task { await self?.handleFailure(.connectionClosed, generation: gen) }
+                        case .other:
+                            break
+                        }
                     }
+                    // Cancelled between the check above and start(): the handler
+                    // may have run before there was anything to cancel.
+                    if Task.isCancelled { conn.cancel() }
                 }
+            } onCancel: {
+                conn.cancel()
             }
         } catch {
             // Don't leave a dead connection behind: the next connect() starts afresh.
-            if let current = connection, ObjectIdentifier(current) == id {
+            if gen == generation, let current = connection {
                 current.cancel()
                 connection = nil
                 fatalError = (error as? HQPlayerError) ?? .connectionClosed
             }
+            if Task.isCancelled { throw CancellationError() }
             throw error
         }
     }
@@ -78,15 +93,21 @@ public actor HQPlayerClient: HQPlayerCommandSink {
         connection = nil
         receiveBuffer.removeAll(keepingCapacity: true)
         fatalError = .connectionClosed
+        generation &+= 1
     }
 
     public func send(_ command: HQPlayerCommand) async throws -> HQPlayerResponse {
         if let fatalError { throw fatalError }
         guard let conn = connection else { throw HQPlayerError.notConnected }
         let payload = HQPlayerCodec.encode(command)
-        try await conn.send(payload)
-        let responseBytes = try await readUntilElementClose(conn: conn)
-        let response = try HQPlayerCodec.parse(responseBytes)
+        let response: HQPlayerResponse
+        do {
+            try await conn.send(payload)
+            response = try await readReply(to: command.name, conn: conn)
+        } catch let error as HQPlayerError where error.isTransportFailure {
+            fatalError = error
+            throw error
+        }
         if let result = response.result, result != "OK" {
             if result == "Error" {
                 throw HQPlayerError.commandError(command: command.name, message: response.body)
@@ -226,13 +247,33 @@ public actor HQPlayerClient: HQPlayerCommandSink {
 
     // MARK: - Internals
 
-    /// A failure reported by the connection `id`. Ignored when that is no
-    /// longer the current connection (after `disconnect()` or a reconnect),
-    /// so a late callback can't tear down a newer one.
-    private func handleFailure(_ error: HQPlayerError, from id: ObjectIdentifier) {
-        guard let current = connection, ObjectIdentifier(current) == id else { return }
+    /// A failure reported for connection `generation`. Ignored when that is
+    /// no longer the current one (after `disconnect()` or a reconnect), so a
+    /// late callback can't tear down a newer connection.
+    private func handleFailure(_ error: HQPlayerError, generation gen: UInt64) {
+        guard gen == generation, connection != nil else { return }
         fatalError = error
         connection = nil
+    }
+
+    /// Most stray documents skipped while waiting for a command's reply.
+    static let maxSkippedDocuments = 8
+
+    /// The next document whose root element is `name`. Documents with any
+    /// other root (a Status push from an earlier subscription, say) aren't
+    /// this command's reply and are skipped, up to `maxSkippedDocuments`.
+    private func readReply(to name: String, conn: any HQPlayerTransport) async throws -> HQPlayerResponse {
+        var skipped: [String] = []
+        while true {
+            let response = try HQPlayerCodec.parse(try await readUntilElementClose(conn: conn))
+            if response.name == name { return response }
+            skipped.append(response.name)
+            if skipped.count >= Self.maxSkippedDocuments {
+                throw HQPlayerError.parseFailure(
+                    "no <\(name)> reply; got \(skipped.map { "<\($0)>" }.joined(separator: ", "))"
+                )
+            }
+        }
     }
 
     /// Drain the socket until `receiveBuffer` holds a complete document,
