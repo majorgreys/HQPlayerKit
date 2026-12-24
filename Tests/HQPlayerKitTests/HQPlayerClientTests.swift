@@ -256,7 +256,24 @@ final class HQPlayerClientTests: XCTestCase {
         XCTAssertEqual(info.name, "chef")
     }
 
-    func test_tooManyMismatchedRepliesThrow() async throws {
+    func test_replyWithADifferentRootIsStillAccepted() async throws {
+        // Reply names aren't verified for every command: only Status pushes
+        // are skipped, anything else is taken as the reply.
+        let t = FakeTransport(chunks: [xmlDecl + "<VolumeReply result=\"OK\"/>"])
+        let c = client(t)
+        try await c.connect()
+        try await withTimeout { try await c.volumeUp() }
+    }
+
+    func test_statusReplyIsNotSkippedForStatus() async throws {
+        let t = FakeTransport(chunks: [xmlDecl + "<Status state=\"1\"/>"])
+        let c = client(t)
+        try await c.connect()
+        let s = try await c.status()
+        XCTAssertEqual(s.state, 1)
+    }
+
+    func test_tooManyStatusPushesThrow() async throws {
         let push = xmlDecl + "<Status state=\"2\"/>"
         let t = FakeTransport(chunks: Array(repeating: push, count: 20))
         let c = client(t)

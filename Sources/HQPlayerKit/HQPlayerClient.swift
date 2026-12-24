@@ -256,22 +256,21 @@ public actor HQPlayerClient: HQPlayerCommandSink {
         connection = nil
     }
 
-    /// Most stray documents skipped while waiting for a command's reply.
+    /// Most stray Status pushes skipped while waiting for a command's reply.
     static let maxSkippedDocuments = 8
 
-    /// The next document whose root element is `name`. Documents with any
-    /// other root (a Status push from an earlier subscription, say) aren't
-    /// this command's reply and are skipped, up to `maxSkippedDocuments`.
+    /// The reply to command `name`. A `<Status>` document read for any other
+    /// command is a push from an earlier subscription, not the reply, and is
+    /// skipped (up to `maxSkippedDocuments`). Any other root is taken as the
+    /// reply: reply names haven't been verified for every command.
     private func readReply(to name: String, conn: any HQPlayerTransport) async throws -> HQPlayerResponse {
-        var skipped: [String] = []
+        var skipped = 0
         while true {
             let response = try HQPlayerCodec.parse(try await readUntilElementClose(conn: conn))
-            if response.name == name { return response }
-            skipped.append(response.name)
-            if skipped.count >= Self.maxSkippedDocuments {
-                throw HQPlayerError.parseFailure(
-                    "no <\(name)> reply; got \(skipped.map { "<\($0)>" }.joined(separator: ", "))"
-                )
+            guard response.name == "Status", name != "Status" else { return response }
+            skipped += 1
+            if skipped >= Self.maxSkippedDocuments {
+                throw HQPlayerError.parseFailure("no <\(name)> reply; got \(skipped) Status pushes")
             }
         }
     }
