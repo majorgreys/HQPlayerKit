@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 /// XML-over-TCP client for HQPlayer Embedded / Desktop on port 4321.
 ///
@@ -14,46 +13,50 @@ public actor HQPlayerClient: HQPlayerCommandSink {
     public let host: String
     public let port: Int
 
-    private var connection: NWConnection?
+    private var connection: (any HQPlayerTransport)?
     private var receiveBuffer = Data()
     /// Connection-failure latch. Once set (a `.failed`/`.cancelled` state on
-    /// the NWConnection or any I/O error) every subsequent call throws this
+    /// the connection or any I/O error) every subsequent call throws this
     /// without touching the socket. `connect()` is the only thing that clears it.
     private var fatalError: HQPlayerError?
+    private let makeTransport: @Sendable (String, Int) -> any HQPlayerTransport
 
     public init(host: String, port: Int = HQPlayerClient.defaultPort) {
+        self.init(host: host, port: port, makeTransport: { NWTransport(host: $0, port: $1) })
+    }
+
+    /// Test seam: inject the transport.
+    init(host: String, port: Int, makeTransport: @escaping @Sendable (String, Int) -> any HQPlayerTransport) {
         self.host = host
         self.port = port
+        self.makeTransport = makeTransport
     }
 
     public func connect() async throws {
         if connection != nil { return }
-        let endpointPort = NWEndpoint.Port(integerLiteral: UInt16(port))
-        let endpointHost = NWEndpoint.Host(host)
-        let conn = NWConnection(host: endpointHost, port: endpointPort, using: .tcp)
+        let conn = makeTransport(host, port)
         connection = conn
         receiveBuffer.removeAll(keepingCapacity: true)
         fatalError = nil
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             var resumed = false
-            conn.stateUpdateHandler = { [weak self] state in
+            conn.start { [weak self] state in
                 switch state {
                 case .ready:
                     if !resumed { resumed = true; cont.resume() }
-                case .failed(let err):
+                case .failed(let message):
                     if !resumed {
                         resumed = true
-                        cont.resume(throwing: HQPlayerError.connectionFailed(err.localizedDescription))
+                        cont.resume(throwing: HQPlayerError.connectionFailed(message))
                     }
-                    Task { await self?.handleFailure(.connectionFailed(err.localizedDescription)) }
+                    Task { await self?.handleFailure(.connectionFailed(message)) }
                 case .cancelled:
                     Task { await self?.handleFailure(.connectionClosed) }
-                default:
+                case .other:
                     break
                 }
             }
-            conn.start(queue: .global(qos: .userInitiated))
         }
     }
 
@@ -68,7 +71,7 @@ public actor HQPlayerClient: HQPlayerCommandSink {
         if let fatalError { throw fatalError }
         guard let conn = connection else { throw HQPlayerError.notConnected }
         let payload = HQPlayerCodec.encode(command)
-        try await sendBytes(conn: conn, data: payload)
+        try await conn.send(payload)
         let responseBytes = try await readUntilElementClose(conn: conn)
         let response = try HQPlayerCodec.parse(responseBytes)
         if let result = response.result, result != "OK" {
@@ -212,50 +215,18 @@ public actor HQPlayerClient: HQPlayerCommandSink {
         connection = nil
     }
 
-    private func sendBytes(conn: NWConnection, data: Data) async throws {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { err in
-                if let err {
-                    cont.resume(throwing: HQPlayerError.sendFailed(err.localizedDescription))
-                } else {
-                    cont.resume()
-                }
-            })
-        }
-    }
-
     /// Drain the socket until `receiveBuffer` contains a complete root
     /// element, then return that element's bytes (leaving any trailing bytes
     /// — there shouldn't be any in v1 — for the next call).
-    private func readUntilElementClose(conn: NWConnection) async throws -> Data {
+    private func readUntilElementClose(conn: any HQPlayerTransport) async throws -> Data {
         while !HQPlayerCodec.isCompleteElement(receiveBuffer) {
-            let chunk = try await receiveOnce(conn: conn)
+            let chunk = try await conn.receive()
             if chunk.isEmpty { throw HQPlayerError.connectionClosed }
             receiveBuffer.append(chunk)
         }
         let out = receiveBuffer
         receiveBuffer.removeAll(keepingCapacity: true)
         return out
-    }
-
-    private func receiveOnce(conn: NWConnection) async throws -> Data {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { content, _, isComplete, err in
-                if let err {
-                    cont.resume(throwing: HQPlayerError.receiveFailed(err.localizedDescription))
-                    return
-                }
-                if let content, !content.isEmpty {
-                    cont.resume(returning: content)
-                    return
-                }
-                if isComplete {
-                    cont.resume(throwing: HQPlayerError.connectionClosed)
-                    return
-                }
-                cont.resume(returning: Data())
-            }
-        }
     }
 
     /// Format dB without trailing-zero noise. HQPlayer accepts integer or
