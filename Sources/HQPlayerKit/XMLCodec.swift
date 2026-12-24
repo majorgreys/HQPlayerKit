@@ -89,68 +89,62 @@ public enum HQPlayerCodec {
     /// Returns true when `data` contains a complete top-level element. Used
     /// by the TCP read loop to know when a response has fully arrived without
     /// re-parsing on every byte.
+    public static func isCompleteElement(_ data: Data) -> Bool {
+        firstElementEnd(data) != nil
+    }
+
+    /// The index just past the first complete top-level element in `data`
+    /// (after any leading XML declaration), or nil when it hasn't fully
+    /// arrived. Bytes from there on belong to the next document.
     ///
     /// Tracks tag depth by scanning bytes: opens `<Foo`, closes `</Foo>` and
     /// self-closing `<Foo .../>` adjust depth. Comments, CDATA, processing
     /// instructions (`<?xml?>`), and DOCTYPE are skipped without affecting
-    /// depth. The capture format only emits one root element, so as soon as
-    /// depth returns to zero after rising we're done.
-    public static func isCompleteElement(_ data: Data) -> Bool {
+    /// depth. As soon as depth returns to zero after rising we're done.
+    static func firstElementEnd(_ data: Data) -> Data.Index? {
         var depth = 0
-        var sawRoot = false
         var i = data.startIndex
         let end = data.endIndex
         while i < end {
-            let b = data[i]
-            if b == 0x3C { // '<'
-                let next = data.index(after: i)
-                if next >= end { return false }
-                let n = data[next]
-                if n == 0x21 { // '<!' — comment, CDATA, doctype
-                    if let close = scanFindClose(data, from: next) {
-                        i = data.index(after: close)
-                        continue
-                    } else {
-                        return false
-                    }
-                } else if n == 0x3F { // '<?' processing instruction
-                    if let close = scanFindPIClose(data, from: next) {
-                        i = data.index(after: close)
-                        continue
-                    } else {
-                        return false
-                    }
-                } else if n == 0x2F { // '</' close tag
-                    if let close = scanFindClose(data, from: next) {
-                        depth -= 1
-                        i = data.index(after: close)
-                        if sawRoot && depth == 0 { return true }
-                        continue
-                    } else {
-                        return false
-                    }
-                } else { // '<Tag ...' open or self-closing
-                    guard let close = scanFindTagClose(data, from: next) else { return false }
-                    if data[close] == 0x2F { // self-closing if char before '>' is '/'
-                        // already self-closing tag — depth net zero
-                        if !sawRoot { sawRoot = true; if depth == 0 { return true } }
-                        i = data.index(after: data.index(after: close))
-                        continue
-                    }
-                    if close > data.startIndex && data[data.index(before: close)] == 0x2F {
-                        if !sawRoot { sawRoot = true; if depth == 0 { return true } }
-                        i = data.index(after: close)
-                        continue
-                    }
+            guard data[i] == 0x3C else { // '<'
+                i = data.index(after: i)
+                continue
+            }
+            let next = data.index(after: i)
+            if next >= end { return nil }
+            switch data[next] {
+            case 0x21: // '<!' — comment, CDATA, doctype
+                guard let close = scanFindClose(data, from: next) else { return nil }
+                i = data.index(after: close)
+            case 0x3F: // '<?' processing instruction
+                guard let close = scanFindPIClose(data, from: next) else { return nil }
+                i = data.index(after: close)
+            case 0x2F: // '</' close tag
+                guard let close = scanFindClose(data, from: next) else { return nil }
+                depth -= 1
+                i = data.index(after: close)
+                if depth <= 0 { return i }
+            default: // '<Tag ...' open or self-closing
+                guard let close = scanFindTagClose(data, from: next) else { return nil }
+                i = data.index(after: close)
+                let selfClosing = data[data.index(before: close)] == 0x2F // '/' before '>'
+                if selfClosing {
+                    if depth == 0 { return i }
+                } else {
                     depth += 1
-                    sawRoot = true
-                    i = data.index(after: close)
-                    continue
                 }
             }
-            i = data.index(after: i)
         }
-        return sawRoot && depth == 0
+        return nil
+    }
+
+    /// Drops leading ASCII whitespace, which XMLParser rejects before an
+    /// XML declaration (left by a newline between two pushed documents).
+    static func trimmingLeadingWhitespace(_ data: Data) -> Data {
+        guard let first = data.firstIndex(where: { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }) else {
+            return Data()
+        }
+        return Data(data[first...])
     }
 
     private static func scanFindClose(_ data: Data, from start: Data.Index) -> Data.Index? {
