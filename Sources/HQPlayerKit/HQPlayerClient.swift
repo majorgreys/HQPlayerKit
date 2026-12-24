@@ -104,7 +104,7 @@ public actor HQPlayerClient: HQPlayerCommandSink {
         let response: HQPlayerResponse
         do {
             try await conn.send(payload)
-            response = try await readReply(to: command.name, conn: conn)
+            response = try await readReply(to: command.name, conn: conn, generation: gen)
         } catch let error as HQPlayerError where error.isTransportFailure {
             // The socket is dead: latch the error and drop the connection so
             // the next connect() makes a new one. Only if it is still the
@@ -273,10 +273,10 @@ public actor HQPlayerClient: HQPlayerCommandSink {
     /// command is a push from an earlier subscription, not the reply, and is
     /// skipped (up to `maxSkippedDocuments`). Any other root is taken as the
     /// reply: reply names haven't been verified for every command.
-    private func readReply(to name: String, conn: any HQPlayerTransport) async throws -> HQPlayerResponse {
+    private func readReply(to name: String, conn: any HQPlayerTransport, generation gen: UInt64) async throws -> HQPlayerResponse {
         var skipped = 0
         while true {
-            let response = try HQPlayerCodec.parse(try await readUntilElementClose(conn: conn))
+            let response = try HQPlayerCodec.parse(try await readUntilElementClose(conn: conn, generation: gen))
             guard response.name == "Status", name != "Status" else { return response }
             skipped += 1
             if skipped >= Self.maxSkippedDocuments {
@@ -289,7 +289,7 @@ public actor HQPlayerClient: HQPlayerCommandSink {
     /// then return exactly that document and keep any bytes after it (the
     /// start of the next document, when two arrive in one read) buffered
     /// for the next call.
-    private func readUntilElementClose(conn: any HQPlayerTransport) async throws -> Data {
+    private func readUntilElementClose(conn: any HQPlayerTransport, generation gen: UInt64) async throws -> Data {
         while true {
             if let end = HQPlayerCodec.firstElementEnd(receiveBuffer) {
                 let document = Data(receiveBuffer[receiveBuffer.startIndex..<end])
@@ -297,6 +297,9 @@ public actor HQPlayerClient: HQPlayerCommandSink {
                 return HQPlayerCodec.trimmingLeadingWhitespace(document)
             }
             let chunk = try await conn.receive()
+            // Another call reconnected while this read waited: the bytes are
+            // from the old connection and `receiveBuffer` is the new one's.
+            if gen != generation { throw HQPlayerError.connectionClosed }
             if chunk.isEmpty { throw HQPlayerError.connectionClosed }
             receiveBuffer.append(chunk)
         }

@@ -59,8 +59,9 @@ final class FakeTransport: HQPlayerTransport, @unchecked Sendable {
     }
 
     /// When set, the first `receive` parks until `releaseParked()`, then
-    /// throws `connectionClosed`.
+    /// returns `parkedReply`, or throws `connectionClosed` when that is nil.
     var parkFirstReceive = false
+    var parkedReply: String?
     private var parked: CheckedContinuation<Void, Never>?
     private var parkedWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -98,6 +99,7 @@ final class FakeTransport: HQPlayerTransport, @unchecked Sendable {
                 }
                 for w in waiters { w.resume() }
             }
+            if let reply = lock.withLock({ parkedReply }) { return Data(reply.utf8) }
             throw HQPlayerError.connectionClosed
         }
         return try lock.withLock {
@@ -324,6 +326,35 @@ final class HQPlayerClientTests: XCTestCase {
         let s = try await c.status()
         XCTAssertEqual(s.state, 2, "the new connection must still work")
         XCTAssertEqual(second.cancelCalls, 0, "the stale send must not cancel the new connection")
+    }
+
+    func test_staleReceiveReturningBytesAfterReconnectLeavesTheNewBufferAlone() async throws {
+        let first = FakeTransport(chunks: []) // second read: EOF
+        first.parkFirstReceive = true
+        // Bytes that arrive on the old connection after the reconnect.
+        first.parkedReply = xmlDecl + "<GetInfo engine=\"stale\"/>" + xmlDecl + "<Status state=\"9\"/>"
+        let second = FakeTransport(chunks: [
+            xmlDecl + "<GetInfo engine=\"5.36.3\"/>",
+            xmlDecl + "<Status state=\"2\"/>",
+        ])
+        let box = TransportQueue([first, second])
+        let c = HQPlayerClient(host: "fake", port: 4321, makeTransport: { _, _ in box.next() })
+        try await c.connect()
+        let stale = Task { try await c.getInfo() } // parks on the old connection
+        await first.waitUntilParked()
+        do { _ = try await c.status(); XCTFail("should throw") } catch {} // EOF on the old one
+        try await withTimeout { try await c.connect() }
+        let info = try await c.getInfo()
+        XCTAssertEqual(info.engine, "5.36.3")
+        first.releaseParked()
+        do {
+            let staleInfo = try await stale.value
+            XCTFail("stale send should throw, got \(staleInfo)")
+        } catch {
+            XCTAssertEqual(error as? HQPlayerError, .connectionClosed)
+        }
+        let s = try await c.status()
+        XCTAssertEqual(s.state, 2, "the new connection's reply must not come from the old one's bytes")
     }
 
     // MARK: Stray pushes are not replies
