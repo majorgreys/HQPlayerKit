@@ -243,6 +243,21 @@ final class HQPlayerClientTests: XCTestCase {
         XCTAssertEqual(t.sent.count, 1, "the second call must not send")
     }
 
+    func test_connectReconnectsAfterEOFOnAReply() async throws {
+        let first = FakeTransport(chunks: []) // EOF on the first read
+        let second = FakeTransport(chunks: [xmlDecl + "<GetInfo engine=\"5.36.3\"/>"])
+        let box = TransportQueue([first, second])
+        let c = HQPlayerClient(host: "fake", port: 4321, makeTransport: { _, _ in box.next() })
+        try await c.connect()
+        do { _ = try await c.getInfo(); XCTFail("should throw") } catch {
+            XCTAssertEqual(error as? HQPlayerError, .connectionClosed)
+        }
+        try await withTimeout { try await c.connect() }
+        let info = try await c.getInfo()
+        XCTAssertEqual(info.engine, "5.36.3")
+        XCTAssertEqual(second.sent.count, 1)
+    }
+
     // MARK: Stray pushes are not replies
 
     func test_bufferedStatusPushIsSkippedForGetInfo() async throws {

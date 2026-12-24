@@ -105,7 +105,12 @@ public actor HQPlayerClient: HQPlayerCommandSink {
             try await conn.send(payload)
             response = try await readReply(to: command.name, conn: conn)
         } catch let error as HQPlayerError where error.isTransportFailure {
+            // The socket is dead: latch the error and drop the connection so
+            // the next connect() makes a new one.
             fatalError = error
+            conn.cancel()
+            connection = nil
+            generation &+= 1
             throw error
         }
         if let result = response.result, result != "OK" {
